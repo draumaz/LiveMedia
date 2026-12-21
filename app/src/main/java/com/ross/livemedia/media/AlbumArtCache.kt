@@ -13,6 +13,7 @@ import android.graphics.PorterDuffColorFilter
 import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.service.notification.StatusBarNotification
 import android.util.LruCache
 import com.ross.livemedia.utils.Logger
@@ -21,6 +22,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 data class CachedArtwork(
     val bitmap: Bitmap?,
@@ -35,6 +37,16 @@ data class SourceMediaActions(
     val fastForwardIntent: PendingIntent? = null,
 )
 
+data class SourceNotificationChange(
+    val actionsChanged: Boolean = false,
+    val artworkChanged: Boolean = false,
+)
+
+private data class SourceArtwork(
+    val bitmap: Bitmap,
+    val revision: Long,
+)
+
 /**
  * Memory-bounded artwork, source icon & trusted PendingIntent cache tuned for Android 18 MemoryLimiter.
  */
@@ -46,28 +58,39 @@ class AlbumArtCache(private val context: Context) {
     private val sourceSmallIconCache = LruCache<String, Icon>(MAX_ICON_ENTRIES)
     private val sourceColorCache = LruCache<String, Int>(MAX_ICON_ENTRIES)
     private val sourceActionsCache = ConcurrentHashMap<String, SourceMediaActions>()
+    private val sourceArtworkCache = LruCache<String, SourceArtwork>(MAX_SOURCE_ART_ENTRIES)
+    private val sourceArtworkSignatures = ConcurrentHashMap<String, Long>()
+    private val sourceArtworkRevision = AtomicLong(0L)
 
     fun getOrLoadArtwork(state: MusicState): CachedArtwork {
-        val key = state.artCacheKey
+        val sourceArtwork = sourceArtworkCache.get(state.packageName)
+        val key = "${state.artCacheKey}|src:${sourceArtwork?.revision ?: 0L}"
         artworkCache.get(key)?.let { return it }
 
-        val rawBitmap = state.albumArt ?: loadBitmapFromUri(state.albumArtUri)
+        val rawBitmap = state.albumArt
+            ?: loadBitmapFromUri(state.albumArtUri)
+            ?: sourceArtwork?.bitmap
+            ?: state.displayIcon
+            ?: loadBitmapFromUri(state.displayIconUri)
         val scaledBitmap = rawBitmap?.let { downscaleBitmap(it, TARGET_ART_PX) }
         val accent = scaledBitmap?.let { extractAccentColor(it) }
 
         val entry = CachedArtwork(bitmap = scaledBitmap, accentColor = accent)
-        if (scaledBitmap != null || state.albumArtUri == null) {
+        if (scaledBitmap != null || (state.albumArtUri == null && state.displayIconUri == null)) {
             artworkCache.put(key, entry)
         }
         return entry
     }
 
+    fun getSourceArtworkRevision(packageName: String): Long =
+        sourceArtworkCache.get(packageName)?.revision ?: 0L
+
     /**
      * Call on a background (IO) thread to avoid cross-package resource loading on the Main thread.
      */
-    fun cacheSourceNotificationInfo(sbn: StatusBarNotification): Boolean {
+    fun cacheSourceNotificationInfo(sbn: StatusBarNotification): SourceNotificationChange {
         val packageName = sbn.packageName
-        val notification = sbn.notification ?: return false
+        val notification = sbn.notification ?: return SourceNotificationChange()
 
         if (notification.color != 0) {
             sourceColorCache.put(packageName, notification.color)
@@ -103,10 +126,117 @@ class AlbumArtCache(private val context: Context) {
             }
         }
 
+        val artworkChanged = cacheSourceNotificationArtwork(notification, packageName)
+
         val extractedActions = extractSourceMediaActions(notification)
         val previous = sourceActionsCache.put(packageName, extractedActions)
-        return previous != extractedActions
+        return SourceNotificationChange(
+            actionsChanged = previous != extractedActions,
+            artworkChanged = artworkChanged,
+        )
     }
+
+    private fun cacheSourceNotificationArtwork(
+        notification: Notification,
+        packageName: String,
+    ): Boolean {
+        val extracted = extractSourceNotificationArtwork(notification, packageName) ?: return false
+        val scaled = try {
+            downscaleBitmap(extracted, TARGET_ART_PX)
+        } catch (e: Exception) {
+            logger.info("Failed scaling source artwork for $packageName: ${e.message}")
+            return false
+        }
+        if (!isUsableArtwork(scaled)) return false
+
+        val signature = bitmapArtSignature(scaled)
+        if (sourceArtworkSignatures[packageName] == signature &&
+            sourceArtworkCache.get(packageName) != null
+        ) {
+            return false
+        }
+
+        sourceArtworkRevision.incrementAndGet().let { revision ->
+            sourceArtworkCache.put(packageName, SourceArtwork(scaled, revision))
+        }
+        sourceArtworkSignatures[packageName] = signature
+        logger.info("Cached source notification artwork for $packageName (${scaled.width}x${scaled.height})")
+        return true
+    }
+
+    private fun extractSourceNotificationArtwork(
+        notification: Notification,
+        packageName: String,
+    ): Bitmap? {
+        extractArtworkFromExtras(notification.extras, packageName)?.let { return it }
+        notification.getLargeIcon()?.let { icon ->
+            extractIconBitmap(icon, packageName)?.takeIf(::isUsableArtwork)?.let { return it }
+        }
+        return null
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractArtworkFromExtras(extras: Bundle?, packageName: String): Bitmap? {
+        if (extras == null) return null
+        val keys = arrayOf(
+            Notification.EXTRA_LARGE_ICON_BIG,
+            Notification.EXTRA_LARGE_ICON,
+            Notification.EXTRA_PICTURE,
+        )
+        for (key in keys) {
+            val value = try {
+                extras.get(key)
+            } catch (_: Exception) {
+                null
+            } ?: continue
+            val bitmap = when (value) {
+                is Bitmap -> value
+                is Icon -> try {
+                    extractIconBitmap(value, packageName)
+                } catch (_: Exception) {
+                    null
+                }
+                else -> null
+            }
+            if (isUsableArtwork(bitmap)) return bitmap
+        }
+        return null
+    }
+
+    private fun extractIconBitmap(icon: Icon, packageName: String): Bitmap? {
+        val drawable = try {
+            val pkgContext = try {
+                context.createPackageContext(packageName, 0)
+            } catch (_: Exception) {
+                context
+            }
+            icon.loadDrawable(pkgContext)
+        } catch (e: Exception) {
+            logger.info("Failed loading notification artwork icon for $packageName: ${e.message}")
+            null
+        } ?: return null
+
+        val intrinsicW = drawable.intrinsicWidth
+        val intrinsicH = drawable.intrinsicHeight
+        if (intrinsicW <= 0 || intrinsicH <= 0) return null
+
+        val scale = minOf(1f, TARGET_ART_PX.toFloat() / maxOf(intrinsicW, intrinsicH))
+        val width = (intrinsicW * scale).toInt().coerceAtLeast(1)
+        val height = (intrinsicH * scale).toInt().coerceAtLeast(1)
+        return try {
+            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bitmap)
+            drawable.setBounds(0, 0, width, height)
+            drawable.draw(canvas)
+            bitmap
+        } catch (e: Exception) {
+            logger.info("Failed drawing notification artwork icon for $packageName: ${e.message}")
+            null
+        }
+    }
+
+    private fun isUsableArtwork(bitmap: Bitmap?): Boolean =
+        bitmap != null && !bitmap.isRecycled && bitmap.width > 0 && bitmap.height > 0
 
     fun clearPackageActions(packageName: String) {
         sourceActionsCache.remove(packageName)
@@ -121,6 +251,8 @@ class AlbumArtCache(private val context: Context) {
     fun clearArtwork() {
         artworkCache.evictAll()
         failedUris.clear()
+        sourceArtworkCache.evictAll()
+        sourceArtworkSignatures.clear()
     }
 
     fun clearAll() {
@@ -371,6 +503,7 @@ class AlbumArtCache(private val context: Context) {
         private const val SMALL_ICON_PX = 64
         private const val MAX_ARTWORK_ENTRIES = 3
         private const val MAX_ICON_ENTRIES = 16
+        private const val MAX_SOURCE_ART_ENTRIES = 8
         private const val MAX_FAILED_URIS = 64
         private const val MAX_DOWNLOAD_BYTES = 4 * 1024 * 1024 // 4 MB safety cap
     }

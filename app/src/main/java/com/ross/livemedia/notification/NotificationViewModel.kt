@@ -299,16 +299,18 @@ class NotificationViewModel(
 
         if (isMediaNotif) {
             scope.launch {
-                val actionsChanged = withContext(Dispatchers.IO) {
+                val sourceChange = withContext(Dispatchers.IO) {
                     artCache.cacheSourceNotificationInfo(sbn)
                 }
+                val actionsChanged = sourceChange.actionsChanged
+                val artworkChanged = sourceChange.artworkChanged
                 val needsSessionCheck = actionsChanged || !mediaStateManager.hasActiveSession()
                 val pushed = if (needsSessionCheck) {
                     mediaStateManager.maybeUpdateMediaController()
                 } else {
                     false
                 }
-                if (actionsChanged && !pushed) {
+                if ((actionsChanged || artworkChanged) && !pushed) {
                     mediaStateManager.getUpdatedMusicState()?.let { state ->
                         if (state.packageName == sbn.packageName) {
                             updateNotification(state, isPeriodicTick = false)
@@ -762,6 +764,7 @@ class NotificationViewModel(
             append(musicState.isEffectivelyPlaying).append('|')
             append(musicState.isPlaying).append('|')
             append(musicState.artCacheKey).append('|')
+            append(artCache.getSourceArtworkRevision(musicState.packageName)).append('|')
             append(effectiveStyle.ordinal).append('|')
             append(shortCriticalText).append('|')
             append(subText).append('|')

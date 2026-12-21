@@ -14,6 +14,8 @@ data class MusicState(
     val artist: String,
     val albumArt: Bitmap?,
     val albumArtUri: Uri?,
+    val displayIcon: Bitmap?,
+    val displayIconUri: Uri?,
     val playbackStateCode: Int,
     val isPlaying: Boolean,
     val isTransientActive: Boolean,
@@ -27,6 +29,7 @@ data class MusicState(
     val sessionActivity: PendingIntent?,
     val sessionToken: MediaSession.Token?,
     val artBitmapSignature: Long,
+    val displayIconSignature: Long,
 ) {
     val isEffectivelyPlaying: Boolean
         get() = isPlaying || isTransientActive
@@ -35,7 +38,8 @@ data class MusicState(
         get() = "$packageName|$title|$artist|$albumName"
 
     val artCacheKey: String
-        get() = "$packageName|${albumArtUri ?: "$title|$albumName"}|$artBitmapSignature"
+        get() = "$packageName|${albumArtUri ?: "$title|$albumName"}|$artBitmapSignature|" +
+            "${displayIconUri ?: ""}|$displayIconSignature"
 
     val isLiveStream: Boolean
         get() = duration <= 0L
@@ -68,6 +72,8 @@ data class MusicState(
             actions != previous.actions ||
             albumArtUri != previous.albumArtUri ||
             artBitmapSignature != previous.artBitmapSignature ||
+            displayIconUri != previous.displayIconUri ||
+            displayIconSignature != previous.displayIconSignature ||
             sessionToken != previous.sessionToken
         ) {
             return false
@@ -95,6 +101,8 @@ data class MusicState(
             actions == other.actions &&
             albumArtUri == other.albumArtUri &&
             artBitmapSignature == other.artBitmapSignature &&
+            displayIconUri == other.displayIconUri &&
+            displayIconSignature == other.displayIconSignature &&
             sessionToken == other.sessionToken
     }
 
@@ -111,6 +119,8 @@ data class MusicState(
         result = 31 * result + actions.hashCode()
         result = 31 * result + (albumArtUri?.hashCode() ?: 0)
         result = 31 * result + artBitmapSignature.hashCode()
+        result = 31 * result + (displayIconUri?.hashCode() ?: 0)
+        result = 31 * result + displayIconSignature.hashCode()
         result = 31 * result + (sessionToken?.hashCode() ?: 0)
         return result
     }
@@ -129,6 +139,8 @@ data class MusicState(
         ): MusicState {
             // Single extraction avoids double JNI/parcel bitmap lookup
             val extractedBitmap = extractMetadataBitmap(metadata)
+            val extractedDisplayIcon = metadata.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
+                ?.takeIf { !it.isRecycled }
             return MusicState(
                 title = metadata.getString(MediaMetadata.METADATA_KEY_TITLE)
                     ?.takeIf { it.isNotBlank() }
@@ -144,6 +156,8 @@ data class MusicState(
                     ?: EMPTY_ARTIST,
                 albumArt = extractedBitmap,
                 albumArtUri = extractMetadataArtUri(metadata),
+                displayIcon = extractedDisplayIcon,
+                displayIconUri = extractMetadataDisplayIconUri(metadata),
                 playbackStateCode = playbackState.state,
                 isPlaying = playbackState.state == PlaybackState.STATE_PLAYING,
                 isTransientActive = isTransientPlaybackState(playbackState.state),
@@ -158,7 +172,8 @@ data class MusicState(
                     ?: EMPTY_ALBUM,
                 sessionActivity = sessionActivity,
                 sessionToken = sessionToken,
-                artBitmapSignature = computeBitmapSignature(extractedBitmap),
+                artBitmapSignature = bitmapArtSignature(extractedBitmap),
+                displayIconSignature = bitmapArtSignature(extractedDisplayIcon),
             )
         }
 
@@ -172,29 +187,32 @@ data class MusicState(
         private fun extractMetadataBitmap(metadata: MediaMetadata): Bitmap? {
             return metadata.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
                 ?: metadata.getBitmap(MediaMetadata.METADATA_KEY_ART)
-                ?: metadata.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
         }
 
         private fun extractMetadataArtUri(metadata: MediaMetadata): Uri? {
             val uriStr = metadata.getString(MediaMetadata.METADATA_KEY_ALBUM_ART_URI)
                 ?: metadata.getString(MediaMetadata.METADATA_KEY_ART_URI)
-                ?: metadata.getString(MediaMetadata.METADATA_KEY_DISPLAY_ICON_URI)
             return uriStr?.takeIf { it.isNotBlank() }?.toUri()
         }
 
-        private fun computeBitmapSignature(bitmap: Bitmap?): Long {
-            if (bitmap == null || bitmap.isRecycled) return 0L
-            val w = bitmap.width
-            val h = bitmap.height
-            if (w <= 0 || h <= 0) return 0L
-            return try {
-                val c1 = bitmap.getPixel(w / 2, h / 2).toLong()
-                val c2 = bitmap.getPixel(w / 4, h / 4).toLong()
-                val c3 = bitmap.getPixel((w * 3) / 4, (h * 3) / 4).toLong()
-                ((w.toLong() shl 48) xor (h.toLong() shl 32) xor c1 xor (c2 shl 7) xor (c3 shl 13))
-            } catch (_: Exception) {
-                (w.toLong() shl 32) xor h.toLong() xor bitmap.generationId.toLong()
-            }
+        private fun extractMetadataDisplayIconUri(metadata: MediaMetadata): Uri? {
+            val uriStr = metadata.getString(MediaMetadata.METADATA_KEY_DISPLAY_ICON_URI)
+            return uriStr?.takeIf { it.isNotBlank() }?.toUri()
         }
+    }
+}
+
+internal fun bitmapArtSignature(bitmap: Bitmap?): Long {
+    if (bitmap == null || bitmap.isRecycled) return 0L
+    val w = bitmap.width
+    val h = bitmap.height
+    if (w <= 0 || h <= 0) return 0L
+    return try {
+        val c1 = bitmap.getPixel(w / 2, h / 2).toLong()
+        val c2 = bitmap.getPixel(w / 4, h / 4).toLong()
+        val c3 = bitmap.getPixel((w * 3) / 4, (h * 3) / 4).toLong()
+        ((w.toLong() shl 48) xor (h.toLong() shl 32) xor c1 xor (c2 shl 7) xor (c3 shl 13))
+    } catch (_: Exception) {
+        (w.toLong() shl 32) xor h.toLong() xor bitmap.generationId.toLong()
     }
 }
